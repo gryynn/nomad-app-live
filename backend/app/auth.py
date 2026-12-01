@@ -25,6 +25,8 @@ from app.config import (
     OIDC_REDIRECT_URI,
     APP_JWT_SECRET,
     SUPABASE_JWT_SECRET,
+    SUPABASE_URL,
+    SUPABASE_SERVICE_KEY,
 )
 
 # ─── OIDC Discovery + JWKS cache ─────────────────────
@@ -89,24 +91,61 @@ async def validate_id_token(id_token: str) -> dict:
 _pending_states = {}
 
 
-def create_auth_state() -> str:
-    """Generate and store a CSRF state parameter."""
+def create_auth_state(client: str = "web") -> str:
+    """Generate and store a CSRF state parameter, remembering which client
+    (``web`` PWA or ``mobile`` APK) started the login."""
     state = secrets.token_urlsafe(32)
-    _pending_states[state] = time.time()
+    _pending_states[state] = (time.time(), client)
     # Cleanup expired states (> 5 min)
     cutoff = time.time() - 300
     for k in list(_pending_states):
-        if _pending_states[k] < cutoff:
+        if _pending_states[k][0] < cutoff:
             del _pending_states[k]
     return state
 
 
-def verify_auth_state(state: str) -> bool:
-    """Verify and consume a CSRF state parameter."""
-    ts = _pending_states.pop(state, None)
-    if ts is None:
-        return False
-    return (time.time() - ts) < 300
+def verify_auth_state(state: str) -> str | None:
+    """Verify and consume a CSRF state parameter. Returns the client that
+    started the login (``web``/``mobile``), or None if invalid/expired."""
+    entry = _pending_states.pop(state, None)
+    if entry is None:
+        return None
+    ts, client = entry
+    return client if (time.time() - ts) < 300 else None
+
+
+# ─── PocketID → Supabase Auth identity ───────────────
+
+async def resolve_canonical_user_id(sub: str, email: str) -> str:
+    """Map a PocketID identity to the Supabase Auth UUID that owns the data.
+
+    1. static map (legacy), 2. Supabase Auth user with the same email
+    (admin API, service key), 3. fall back to the PocketID ``sub``.
+    Matching by email lets any household member log in with PocketID and
+    land on their own data, without a hand-maintained table."""
+    if sub in _POCKETID_TO_SUPABASE:
+        return _POCKETID_TO_SUPABASE[sub]
+    if email and SUPABASE_URL and SUPABASE_SERVICE_KEY:
+        try:
+            headers = {
+                "apikey": SUPABASE_SERVICE_KEY,
+                "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+            }
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(
+                    f"{SUPABASE_URL}/auth/v1/admin/users",
+                    params={"page": 1, "per_page": 1000},
+                    headers=headers,
+                )
+            if resp.status_code == 200:
+                for u in resp.json().get("users", []):
+                    if (u.get("email") or "").lower() == email.lower():
+                        return u["id"]
+            else:
+                print(f"[AUTH] Supabase user lookup failed: {resp.status_code}")
+        except Exception as e:  # network: fall back below
+            print(f"[AUTH] Supabase user lookup error: {e}")
+    return sub
 
 
 # ─── Local JWT (issued by this backend) ──────────────

@@ -10,6 +10,7 @@ from app.auth import (
     create_auth_state,
     verify_auth_state,
     create_access_token,
+    resolve_canonical_user_id,
 )
 from app.config import (
     OIDC_CLIENT_ID,
@@ -88,10 +89,13 @@ async def auth_me(user=Depends(get_current_user)):
 
 
 @app.get("/api/auth/login")
-async def auth_login():
-    """Initiate OIDC login — redirect to PocketID authorize endpoint."""
+async def auth_login(client: str = "web"):
+    """Initiate OIDC login — redirect to PocketID authorize endpoint.
+
+    ``?client=mobile`` is used by the Android app: the callback then hands the
+    token back through the ``nomad://callback`` deep link instead of the PWA."""
     oidc = await get_oidc_config()
-    state = create_auth_state()
+    state = create_auth_state("mobile" if client == "mobile" else "web")
     authorize_url = oidc["authorization_endpoint"]
     params = (
         f"?client_id={OIDC_CLIENT_ID}"
@@ -112,7 +116,8 @@ async def auth_callback(code: str = None, state: str = None, error: str = None):
     if not code or not state:
         raise HTTPException(status_code=400, detail="Missing code or state")
 
-    if not verify_auth_state(state):
+    client = verify_auth_state(state)
+    if not client:
         raise HTTPException(status_code=400, detail="Invalid or expired state")
 
     # Exchange code for tokens
@@ -155,9 +160,16 @@ async def auth_callback(code: str = None, state: str = None, error: str = None):
             status_code=302,
         )
 
-    user_id = claims.get("sub")
+    sub = claims.get("sub")
     email = claims.get("email", "")
-    print(f"[AUTH] OIDC login success: {email} ({user_id})")
+    user_id = await resolve_canonical_user_id(sub, email)
+    print(f"[AUTH] OIDC login success ({client}): {email} ({sub} -> {user_id})")
+
+    if client == "mobile":
+        # The phone records in the background for days: a 30-day token avoids
+        # silent upload failures. Handed back via the app's deep link.
+        local_token = create_access_token(user_id, email, expires_hours=24 * 30)
+        return RedirectResponse(url=f"nomad://pocketid?token={local_token}", status_code=302)
 
     # Mint local JWT
     local_token = create_access_token(user_id, email)
