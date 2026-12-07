@@ -150,7 +150,7 @@ export default function Login({ onLogin }) {
             onClick={onLogin}
             style={{ ...linkStyle, fontSize: 11, opacity: 0.45, marginTop: 6 }}
           >
-            SSO (PocketID)
+            Se connecter avec Green Cloud
           </button>
         )}
 
