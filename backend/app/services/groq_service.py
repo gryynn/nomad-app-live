@@ -53,6 +53,21 @@ class GroqService:
             return {"text": "", "duration": 0, "segments": []}
         return await self._call_groq_api(audio_data, engine, "audio.webm", key)
 
+    async def transcribe_bytes(self, audio_data: bytes, mime_type: str = "audio/webm", api_key: str | None = None) -> dict:
+        """Transcribe pre-normalized audio bytes with an explicit MIME type.
+
+        Used by the LIVE path after `live_service` has prepared the audio
+        (WebM for APK chunks, WAV for extracted PWA slices). No WebM header
+        validation here — the caller already decided the shape."""
+        key = api_key or self.api_key
+        if not key:
+            raise ValueError("GROQ_API_KEY is not configured")
+        if len(audio_data) < 44:
+            print(f"[GROQ] Chunk skipped: too small ({len(audio_data)}B)")
+            return {"text": "", "duration": 0, "segments": []}
+        fname = "audio.wav" if "wav" in mime_type else "audio.webm"
+        return await self._call_groq_api(audio_data, "groq-turbo", fname, key)
+
     async def transcribe(self, session_id: str, audio_url: str, engine: str = "groq-turbo", api_key: str | None = None) -> dict:
         key = api_key or self.api_key
         if not key:

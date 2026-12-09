@@ -331,7 +331,12 @@ async def transcribe_chunk(
     auto: bool = Query(False, description="True if LIVE auto-trigger. False = manual (always runs)."),
     user=Depends(get_current_user),
 ):
-    """Transcribe a single chunk from nomad-audio-chunks. Returns transcript text immediately."""
+    """Transcribe a single chunk from the storage backend (every STORAGE_DRIVER).
+
+    Handles both chunk shapes: standalone APK chunks (container header present)
+    go straight to Groq; PWA stream slices (no header) are rebuilt and their
+    tail extracted to 16 kHz mono WAV first. Returns transcript text immediately.
+    """
     if auto:
         prefs = await get_user_preferences(user["id"])
         if not prefs.auto_transcribe:
@@ -348,38 +353,14 @@ async def transcribe_chunk(
 
     groq_key = await resolve_api_key(user["id"], "groq")
 
-    chunk_path = f"{session_id}/chunk_{str(seq).zfill(4)}.webm"
-    chunk_url = f"{SUPABASE_URL}/storage/v1/object/nomad-audio-chunks/{chunk_path}"
+    from app.services import live_service
+    from app.services.storage import get_storage_backend
+
+    backend = get_storage_backend()
 
     try:
-        # Download chunk from Supabase Storage (retry with delay for propagation)
-        storage_headers = {
-            "apikey": SUPABASE_SERVICE_KEY,
-            "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
-        }
-        audio_data = None
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            for attempt in range(3):
-                resp = await client.get(chunk_url, headers=storage_headers)
-                if resp.status_code == 200 and len(resp.content) > 100:
-                    audio_data = resp.content
-                    break
-                # Chunk not yet propagated in storage — wait and retry
-                import asyncio
-                wait = 2 * (attempt + 1)
-                print(f"[CHUNK-TR] {session_id} seq={seq}: storage returned {resp.status_code} ({len(resp.content)}B), retry in {wait}s (attempt {attempt+1}/3)")
-                await asyncio.sleep(wait)
-
-        if not audio_data or len(audio_data) < 100:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Chunk not found or empty after retries: {chunk_path}"
-            )
-
-        print(f"[CHUNK-TR] {session_id} seq={seq}: downloaded {len(audio_data)}B, sending to Groq...")
-
-        # Transcribe via Groq (30s chunk = ~500KB, well under 25MB limit)
-        result = await groq_service.transcribe_chunk(audio_data, api_key=groq_key)
+        print(f"[CHUNK-TR] {session_id} seq={seq}: reading chunk from {backend.name}, sending to Groq...")
+        result = await live_service.transcribe_chunk_now(session_id, seq, groq_key)
         text = result.get("text", "").strip()
         duration = result.get("duration", 0)
 
@@ -391,6 +372,8 @@ async def transcribe_chunk(
             "segments": result.get("segments", []),
         }
 
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Chunk not found: {seq}")
     except HTTPException:
         raise
     except httpx.HTTPStatusError as e:

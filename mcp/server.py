@@ -152,5 +152,17 @@ async def list_attachments(session_id: str) -> list[dict]:
     return await _get(f"/api/sessions/{session_id}/attachments")
 
 
+@mcp.tool()
+async def live_transcript(session_id: Optional[str] = None, last_minutes: Optional[int] = None) -> dict:
+    """Ce que NOMAD entend en ce moment (enregistrement en cours, mis à jour
+    toutes les ~30 s)."""
+    params: dict[str, Any] = {}
+    if last_minutes:
+        params["last_minutes"] = last_minutes
+    if session_id:
+        return await _get(f"/api/live/{session_id}", **params)
+    return await _get("/api/live/current", **params)
+
+
 if __name__ == "__main__":
     mcp.run()

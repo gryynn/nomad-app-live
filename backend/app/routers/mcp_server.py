@@ -165,6 +165,17 @@ TOOLS_SCHEMA: list[dict] = [
             "required": ["session_id"],
         },
     },
+    {
+        "name": "live_transcript",
+        "description": "Ce que NOMAD entend en ce moment (enregistrement en cours, mis à jour toutes les ~30 s).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string", "description": "Optionnel : une session en particulier. Par défaut, la session en cours la plus récente."},
+                "last_minutes": {"type": "integer", "description": "Optionnel : ne renvoyer que les segments des N dernières minutes."},
+            },
+        },
+    },
 ]
 
 
@@ -240,6 +251,15 @@ async def _call_tool(name: str, args: dict, token: str) -> Any:
 
     if name == "list_attachments":
         return await _proxy_get(f"/api/sessions/{args['session_id']}/attachments", token)
+
+    if name == "live_transcript":
+        sid = args.get("session_id")
+        params = {}
+        if args.get("last_minutes"):
+            params["last_minutes"] = args["last_minutes"]
+        if sid:
+            return await _proxy_get(f"/api/live/{sid}", token, **params)
+        return await _proxy_get("/api/live/current", token, **params)
 
     raise HTTPException(status_code=404, detail=f"Unknown tool: {name}")
 

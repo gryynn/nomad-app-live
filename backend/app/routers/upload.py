@@ -19,6 +19,7 @@ from app.auth import get_current_user, create_audio_token
 from app.services.storage import get_storage_backend
 from app.services.storage.supabase import SupabaseStorageBackend
 from app.services import storage_quota
+from app.services import live_service
 
 router = APIRouter(prefix="/upload", tags=["upload"])
 
@@ -601,6 +602,7 @@ async def upload_chunk(
     session_id: str,
     idx: int,
     file: UploadFile = File(...),
+    background_tasks: BackgroundTasks = None,
     user=Depends(get_current_user),
 ):
     """Receive one live-recording chunk and store it via the configured backend.
@@ -611,6 +613,9 @@ async def upload_chunk(
     Frontend hook `useChunkUploader.js` POSTs each 30s slice here. The chunk is
     stored under key `chunks/{session_id}/chunk_NNNN.webm`. The assembler
     (`_do_assembly_background`) reads them back via `backend.download(...)`.
+
+    Also marks the session live (owner + last_chunk_at) and queues a
+    background transcription of this chunk when enabled.
     """
     if idx < 0 or idx > 99999:
         raise HTTPException(status_code=400, detail="Invalid chunk index")
@@ -629,6 +634,22 @@ async def upload_chunk(
         if not data:
             raise HTTPException(status_code=400, detail="Empty chunk")
         await backend.upload(chunk_key, data, content_type)
+
+        # Mark the session live in storage: ownership + recency. Best-effort
+        # except for an ownership clash, which must refuse the chunk.
+        try:
+            await live_service.note_chunk_received(backend, session_id, user["id"])
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except Exception as e:
+            print(f"[UPLOAD] live state write failed for {session_id}: {e}")
+
+        # Fire-and-forget live transcription (never blocks, never fails the upload).
+        if background_tasks is not None:
+            background_tasks.add_task(
+                live_service.live_transcribe_chunk, session_id, user["id"], idx
+            )
+
         return {"ok": True, "key": chunk_key, "size": len(data)}
     except HTTPException:
         raise
@@ -647,6 +668,19 @@ async def assemble_chunks(req: AssembleRequest, background_tasks: BackgroundTask
     # gate trigger only if the user is already over — the actual assembled
     # file lands on disk in _do_assembly_background regardless.
     await _enforce_quota(user_id, 0)
+
+    # If the client didn't send a live transcript but we transcribed chunks
+    # server-side during recording, use those segments as the provisional
+    # transcript. The final transcription flow still runs and overwrites it.
+    if not req.live_transcript:
+        try:
+            provisional = await live_service.build_live_transcript(
+                get_storage_backend(), req.session_id
+            )
+            if provisional.strip():
+                req.live_transcript = provisional
+        except Exception as e:
+            print(f"[ASSEMBLE] live transcript read failed for {req.session_id}: {e}")
 
     try:
         session_data = {
