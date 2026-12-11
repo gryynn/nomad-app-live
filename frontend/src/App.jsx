@@ -578,6 +578,8 @@ function AppContent({ user, signOut }) {
 
   // Stealth mode (LIVE)
   const [stealthMode, setStealthMode] = useState(false);
+  // Server-side LIVE text (what agents read via MCP live_transcript).
+  const [liveServerText, setLiveServerText] = useState("");
 
   // Section collapse states
   const [captureOpen, setCaptureOpen] = useState(true);
@@ -890,6 +892,27 @@ function AppContent({ user, signOut }) {
       lastSpeechLenRef.current = full.length;
     }
   }, [speech.transcript, isRecording, recMode, speech.isListening, speech.interimText]);
+
+  // LIVE mode: poll the server transcript (Groq, per uploaded chunk).
+  useEffect(() => {
+    if (!isRecording || recMode !== "live") return;
+    setLiveServerText("");
+    const base = import.meta.env.VITE_API_URL || "";
+    const tick = async () => {
+      const sid = recordingIdRef.current;
+      if (!sid) return;
+      try {
+        const r = await fetch(`${base}/api/live/${sid}`, {
+          headers: { Authorization: `Bearer ${localStorage.getItem("nomad_token") || ""}` },
+        });
+        if (!r.ok) return;
+        const d = await r.json();
+        setLiveServerText((d.transcript || "").trim());
+      } catch (_) { /* offline: keep last text */ }
+    };
+    const id = setInterval(tick, 5000);
+    return () => clearInterval(id);
+  }, [isRecording, recMode]);
 
   // LIVE mode: transcribe each chunk via Whisper as it's uploaded
   useEffect(() => {
@@ -2573,6 +2596,9 @@ function AppContent({ user, signOut }) {
                         <span style={{ fontSize: 11, color: "var(--text-soft)" }}>
                           {liveEditText ? `${liveEditText.trim().split(/\s+/).filter(Boolean).length} mots capturés` : "En attente..."}
                         </span>
+                        <button className="btn btn-sm btn-ghost" style={{ fontSize: 11, marginTop: 6 }} onClick={() => setStealthMode(false)}>
+                          Mode discret : afficher le texte
+                        </button>
                       </div>
                     ) : (
                       /* ─── NORMAL: full transcript view ─── */
@@ -2586,6 +2612,12 @@ function AppContent({ user, signOut }) {
                         {speech.interimText && (
                           <div className="live-interim">{speech.interimText}...</div>
                         )}
+                        <div style={{ fontSize: 11, color: "var(--text-soft)", padding: "6px 2px 2px" }}>
+                          Texte serveur (ce que lisent les agents, ~10 s de retard)
+                        </div>
+                        <div style={{ fontSize: 13, lineHeight: 1.5, color: "var(--text)", background: "var(--surface)", border: "1px dashed var(--border)", borderRadius: "var(--radius)", padding: "8px 12px", maxHeight: 160, overflowY: "auto", whiteSpace: "pre-wrap" }}>
+                          {liveServerText || "En attente du premier morceau…"}
+                        </div>
                         {whisperText && (
                           <div style={{ fontSize: 11, color: "var(--accent)", padding: "4px 8px", opacity: 0.8 }}>
                             Whisper: {whisperSegmentsRef.current.length} chunks transcrits · {whisperText.split(/\s+/).filter(Boolean).length} mots
