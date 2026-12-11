@@ -526,6 +526,12 @@ function AppContent({ user, signOut }) {
   const visibilityHandlerRef = useRef(null);
   const pageHideHandlerRef = useRef(null);
   const [recBackgroundWarning, setRecBackgroundWarning] = useState(false);
+  // Mute watchdog: a desktop session once recorded pure digital silence
+  // (wrong/muted input) with no warning. Flag it after 4 s of flat signal.
+  const [micSilent, setMicSilent] = useState(false);
+  const [micList, setMicList] = useState([]);
+  const [micChoice, setMicChoice] = useState(() => localStorage.getItem("nomad-device") || "");
+  const silenceTimerRef = useRef(null);
 
   // Recovery state
   const [recoveryData, setRecoveryData] = useState(null);
@@ -1037,6 +1043,9 @@ function AppContent({ user, signOut }) {
       };
 
       recorder.onstop = async () => {
+        clearInterval(silenceTimerRef.current);
+        silenceTimerRef.current = null;
+        setMicSilent(false);
         stream.getTracks().forEach((t) => t.stop());
         displayCleanupRef.current?.();
         displayCleanupRef.current = null;
@@ -1086,6 +1095,31 @@ function AppContent({ user, signOut }) {
 
       recorder.start(1000);
       console.log("[REC] MediaRecorder started, state:", recorder.state);
+
+      // Mute watchdog (see micSilent).
+      clearInterval(silenceTimerRef.current);
+      setMicSilent(false);
+      {
+        const buf = new Uint8Array(analyser.fftSize);
+        let silentMs = 0;
+        silenceTimerRef.current = setInterval(() => {
+          const an = analyserRef.current;
+          if (!an) return;
+          an.getByteTimeDomainData(buf);
+          let peak = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const d = Math.abs(buf[i] - 128);
+            if (d > peak) peak = d;
+          }
+          if (peak <= 1) {
+            silentMs += 250;
+            if (silentMs >= 4000) setMicSilent(true);
+          } else {
+            silentMs = 0;
+            setMicSilent(false);
+          }
+        }, 250);
+      }
       setRecMode(captureMode);
       setIsRecording(true);
       setIsPaused(false);
@@ -1334,6 +1368,22 @@ function AppContent({ user, signOut }) {
     setIsPaused(false);
     setStealthMode(false);
     setSuccess("Enregistrement annulé");
+  }
+
+  // ─── Mute watchdog: list inputs, restart on another mic ─────────
+  useEffect(() => {
+    if (!micSilent) return;
+    navigator.mediaDevices.enumerateDevices()
+      .then((all) => setMicList(all.filter((d) => d.kind === "audioinput")))
+      .catch(() => {});
+  }, [micSilent]);
+
+  function restartWithMic() {
+    const m = recMode;
+    if (micChoice) localStorage.setItem("nomad-device", micChoice);
+    else localStorage.removeItem("nomad-device");
+    cancelRecording(true);
+    setTimeout(() => startRecording(m || "rec"), 700);
   }
 
   // ─── Auto-create tags that don't exist yet ─────────
@@ -2460,6 +2510,25 @@ function AppContent({ user, signOut }) {
                   />
                 </div>
                 {isPaused && <div style={{ textAlign: "center", color: "var(--orange)", fontSize: 13, padding: "4px 0" }}>En pause</div>}
+
+                {micSilent && (
+                  <div style={{ textAlign: "center", color: "var(--red)", fontSize: 12, padding: "6px 10px", lineHeight: 1.4 }}>
+                    🔇 Micro muet : aucun son n'arrive depuis 4 s. Vérifie qu'il n'est pas coupé
+                    (Windows, Teams, casque) ou choisis-en un autre :
+                    <div style={{ display: "flex", gap: 6, justifyContent: "center", marginTop: 6, flexWrap: "wrap" }}>
+                      <select value={micChoice} onChange={(e) => setMicChoice(e.target.value)}
+                        style={{ fontSize: 12, padding: "4px 6px", maxWidth: 260 }}>
+                        <option value="">Micro par défaut</option>
+                        {micList.map((d, i) => (
+                          <option key={d.deviceId || i} value={d.deviceId}>{d.label || `Micro ${i + 1}`}</option>
+                        ))}
+                      </select>
+                      <button className="mode-btn" style={{ fontSize: 12, padding: "4px 10px" }} onClick={restartWithMic}>
+                        Relancer avec ce micro
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {recBackgroundWarning && (
                   <div style={{ textAlign: "center", color: "var(--orange)", fontSize: 12, padding: "6px 10px", lineHeight: 1.3 }}>
